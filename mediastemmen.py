@@ -2,11 +2,13 @@
 # requires-python = ">=3.10"
 # dependencies = ["sherpa-onnx>=1.12", "numpy>=2"]
 # ///
-"""Stemafdrukken van Tweede Kamerleden en bewindspersonen, gemaakt uit het openbare geluid van de Kamer.
+"""Stemafdrukken van Kamerleden, bewindspersonen en mensen met een publieke rol in de media, gemaakt uit
+openbaar geluid: debatten van de Tweede Kamer (fragmenten.tsv) en podcasts en uitzendingen (media.tsv).
 
-    uv run kamerstemmen.py maak                      # alle afdrukken -> kamerstemmen.npz
-    uv run kamerstemmen.py maak --naam "Rob Jetten"  # alleen wie je noemt
-    uv run kamerstemmen.py vergelijk opname.mp3 --van 63 --tot 95
+    uv run mediastemmen.py maak                      # alle afdrukken -> mediastemmen.npz
+    uv run mediastemmen.py maak --naam "Rob Jetten"  # alleen wie je noemt
+    uv run mediastemmen.py maak --bron kamer          # alleen uit de Kamer
+    uv run mediastemmen.py vergelijk opname.mp3 --van 63 --tot 95
 
 Nodig: uv (of Python met sherpa-onnx en numpy) en ffmpeg.
 """
@@ -97,38 +99,68 @@ def fragment(ex, row: dict) -> np.ndarray | None:
     return embed(ex, audio[int(SKIP_S * RATE):int(end * RATE)])
 
 
-def make(args) -> None:
-    with open(HERE / "fragmenten.tsv", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f, delimiter="\t"))
-    people: dict[str, list] = {}
+def media_fragments(ex, rows: list[dict]) -> dict[str, list]:
+    """Afdrukken uit podcasts en uitzendingen: per aflevering het geluid één keer ophalen, dan per
+    persoon de beurten (spans, in seconden) die bij die stem horen."""
+    got: dict[str, list] = {}
+    by_url: dict[str, list] = {}
     for r in rows:
-        if not args.naam or r["naam"] in args.naam:
-            people.setdefault(r["naam"], []).append(r)
-    if not people:
-        sys.exit("Niemand gevonden met die naam in fragmenten.tsv.")
-    ex = extractor()
-    names, vectors = [], []
-    for name, mine in people.items():
-        got = []
+        by_url.setdefault(r["audio_url"], []).append(r)
+    for i, (url, mine) in enumerate(by_url.items(), 1):
+        print(f"  aflevering {i}/{len(by_url)}: {mine[0]['podcast']} {mine[0]['datum']}", file=sys.stderr)
+        try:
+            audio = load(url)
+        except subprocess.SubprocessError as e:
+            print(f"  geluid niet op te halen: {str(e)[:100]}", file=sys.stderr)
+            continue
+        length, expected = len(audio) / RATE, float(mine[0]["duur"])
+        if abs(length - expected) > 2 + 0.02 * expected:
+            # De uitgever heeft er andere reclame in gezet: de tijden kloppen niet meer.
+            print(f"  andere lengte ({length:.0f} s, verwacht {expected:.0f} s), overgeslagen", file=sys.stderr)
+            continue
         for r in mine:
-            try:
-                v = fragment(ex, r)
-            except subprocess.SubprocessError as e:
-                print(f"  {name}: {str(e)[:100]}", file=sys.stderr)
-                v = None
-            if v is not None:
-                got.append(v)
-        if len(got) >= 2:  # fragmenten moeten op elkaar lijken
-            vs = np.array(got)
+            spans = [tuple(map(float, s.split("-"))) for s in r["spans"].split(";") if s]
+            vs = [embed(ex, audio[int(a * RATE):int(b * RATE)]) for a, b in spans]
+            c = np.mean(vs, axis=0)
+            got.setdefault(r["naam"], []).append(c / np.linalg.norm(c))
+    return got
+
+
+def make(args) -> None:
+    def read(name: str) -> list[dict]:
+        path = HERE / name
+        if not path.exists():
+            return []
+        with open(path, encoding="utf-8") as f:
+            return [r for r in csv.DictReader(f, delimiter="\t") if not args.naam or r["naam"] in args.naam]
+    kamer = read("fragmenten.tsv") if args.bron in ("alles", "kamer") else []
+    media = read("media.tsv") if args.bron in ("alles", "media") else []
+    if not kamer and not media:
+        sys.exit("Niemand gevonden met die naam in fragmenten.tsv of media.tsv.")
+    ex = extractor()
+    got = media_fragments(ex, media) if media else {}
+    for r in kamer:
+        try:
+            v = fragment(ex, r)
+        except subprocess.SubprocessError as e:
+            print(f"  {r['naam']}: {str(e)[:100]}", file=sys.stderr)
+            v = None
+        if v is not None:
+            got.setdefault(r["naam"], []).append(v)
+    names, vectors = [], []
+    for name in sorted({r["naam"] for r in kamer + media}):
+        got_ = got.get(name, [])
+        if len(got_) >= 2:  # fragmenten moeten op elkaar lijken
+            vs = np.array(got_)
             agree = [float(np.mean([vs[i] @ vs[j] for j in range(len(vs)) if j != i])) for i in range(len(vs))]
-            got = [v for v, a in zip(got, agree) if a >= AGREE]
-        if not got:
+            got_ = [v for v, a in zip(got_, agree) if a >= AGREE]
+        if not got_:
             print(f"– {name}: geen bruikbaar geluid", file=sys.stderr)
             continue
-        c = np.mean(got, axis=0)
+        c = np.mean(got_, axis=0)
         names.append(name)
         vectors.append(c / np.linalg.norm(c))
-        print(f"✓ {name}: {len(got)} fragment(en)", file=sys.stderr)
+        print(f"✓ {name}: {len(got_)} fragment(en)", file=sys.stderr)
     out = Path(args.uit)
     np.savez(out, names=np.array(names), vectors=np.array(vectors, dtype=np.float32), model=MODEL)
     print(f"{len(names)} stemmen in {out}")
@@ -156,12 +188,14 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("maak", help="maak de afdrukken uit het Kamergeluid")
     p.add_argument("--naam", action="append", help="alleen deze persoon (mag vaker)")
-    p.add_argument("--uit", default="kamerstemmen.npz")
+    p.add_argument("--bron", choices=["alles", "kamer", "media"], default="alles",
+                   help="kamer: alleen de Kamer (fragmenten.tsv); media: alleen podcasts en tv (media.tsv)")
+    p.add_argument("--uit", default="mediastemmen.npz")
     p = sub.add_parser("vergelijk", help="wie is deze stem? Geef een stuk waarin één persoon praat")
     p.add_argument("opname")
     p.add_argument("--van", type=float, help="begin in seconden")
     p.add_argument("--tot", type=float, help="eind in seconden")
-    p.add_argument("--afdrukken", default="kamerstemmen.npz")
+    p.add_argument("--afdrukken", default="mediastemmen.npz")
     p.add_argument("--top", type=int, default=5)
     args = ap.parse_args()
     make(args) if args.cmd == "maak" else compare(args)
